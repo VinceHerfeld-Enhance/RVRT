@@ -3,10 +3,7 @@ import torch.nn as nn
 from .network_rvrt import RVRT
 from pathlib import Path
 
-CHECKPOINT = Path(__file__).parent / "model_zoo/003_RVRT_videosr_bd_Vimeo_14frames.pth"
-
-
-def load_rvrt_model():
+def load_rvrt_model(checkpoint_path=None):
     model = RVRT(
         upscale=4,
         clip_size=2,
@@ -22,7 +19,7 @@ def load_rvrt_model():
         attention_window=[3, 3],
         cpu_cache_length=100,
     ).eval()
-    pretrained_model = torch.load(CHECKPOINT)
+    pretrained_model = torch.load(checkpoint_path)
     model.load_state_dict(
         pretrained_model["params"] if "params" in pretrained_model.keys() else pretrained_model, strict=True
     )
@@ -31,7 +28,7 @@ def load_rvrt_model():
     return model
 
 
-def rvrt_inference_chunked(model, video, clip_size=2, overlap=1):
+def rvrt_inference_chunked(model, video, chunk_size=2, overlap=1):
     """
     Run RVRT on a long video using temporal chunking.
 
@@ -45,7 +42,7 @@ def rvrt_inference_chunked(model, video, clip_size=2, overlap=1):
         out_video: torch.Tensor, shape (B, T, C, H*scale, W*scale)
     """
     B, T, C, H, W = video.shape
-    pad_frames = (clip_size - (T % clip_size)) % clip_size
+    pad_frames = (chunk_size - (T % chunk_size)) % chunk_size
     if pad_frames > 0:
         last_frame = video[:, -1:].repeat(1, pad_frames, 1, 1, 1)
         video = torch.cat([video, last_frame], dim=1)
@@ -54,9 +51,8 @@ def rvrt_inference_chunked(model, video, clip_size=2, overlap=1):
     idx = 0
 
     while idx < T:
-        end_idx = min(idx + clip_size - 1, T)
+        end_idx = min(idx + chunk_size - 1, T)
         clip = video[:, idx : end_idx + 1]  # shape (B, clip_size, C, H, W)
-        print(clip.shape)
         with torch.no_grad():
             out_clip = model(clip)  # shape (B, clip_size, C, H*scale, W*scale)
 
@@ -66,7 +62,7 @@ def rvrt_inference_chunked(model, video, clip_size=2, overlap=1):
         else:
             outputs.append(out_clip[:, overlap:])  # skip first 'overlap' frames
 
-        idx += clip_size - overlap
+        idx += chunk_size - overlap
 
     # Concatenate all output clips along temporal dimension
     out_video = torch.cat(outputs, dim=1)  # (B, T, C, H*scale, W*scale)
