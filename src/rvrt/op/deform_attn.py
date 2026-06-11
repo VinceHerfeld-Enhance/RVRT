@@ -53,6 +53,7 @@ class Mlp(nn.Module):
 class DeformAttnFunction(Function):
 
     @staticmethod
+    @torch.amp.custom_fwd(device_type='cuda', cast_inputs=torch.float32)
     def forward(ctx,
                 q,
                 kv,
@@ -84,6 +85,7 @@ class DeformAttnFunction(Function):
         return output
 
     @staticmethod
+    @torch.amp.custom_bwd(device_type='cuda')
     @once_differentiable
     def backward(ctx, grad_output):
         if not grad_output.is_cuda:
