@@ -205,7 +205,7 @@ class RaftFlowWrapper(nn.Module):
     is correct), at higher (iterative) cost.
     """
 
-    def __init__(self, weights_path=None, num_flow_updates=12):
+    def __init__(self, weights_path=None, num_flow_updates=12, min_size=128):
         super().__init__()
         # Lazy import so spynet-only runs never touch torchvision's optical_flow.
         from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
@@ -217,18 +217,30 @@ class RaftFlowWrapper(nn.Module):
             sd = torch.load(weights_path, map_location="cpu")
             self.model.load_state_dict(sd.get("params", sd) if isinstance(sd, dict) else sd)
         self.num_flow_updates = int(num_flow_updates)
+        # torchvision RAFT downsamples by 8 and its correlation pyramid needs
+        # feature maps >= 16, i.e. input dims >= 128. LR training frames (e.g.
+        # 64x64) are below that, so we run RAFT at an upscaled working size and
+        # rescale the flow back to the input resolution (the trick SpyNet uses
+        # with its /32 floor).
+        self.min_size = int(min_size)
 
     def forward(self, ref, supp):
         h, w = ref.shape[-2:]
-        ph, pw = (8 - h % 8) % 8, (8 - w % 8) % 8
+        hw = max(((h + 7) // 8) * 8, self.min_size)   # >= min_size, multiple of 8
+        ww = max(((w + 7) // 8) * 8, self.min_size)
+        resize = (hw, ww) != (h, w)
 
         def prep(x):
-            if ph or pw:
-                x = F.pad(x, (0, pw, 0, ph), mode="replicate")
+            if resize:
+                x = F.interpolate(x, size=(hw, ww), mode="bilinear", align_corners=False)
             return x * 2.0 - 1.0  # [0,1] -> [-1,1]
 
         flow = self.model(prep(ref), prep(supp), num_flow_updates=self.num_flow_updates)[-1]
-        return flow[:, :, :h, :w]
+        if resize:
+            flow = F.interpolate(flow, size=(h, w), mode="bilinear", align_corners=False)
+            flow[:, 0] *= float(w) / float(ww)   # rescale x-displacement to input px
+            flow[:, 1] *= float(h) / float(hw)   # rescale y-displacement to input px
+        return flow
 
 
 class GuidedDeformAttnPack(DeformAttnPack):
