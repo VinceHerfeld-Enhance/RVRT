@@ -192,6 +192,45 @@ class SpyNet(nn.Module):
         return flow_list[0] if len(flow_list) == 1 else flow_list
 
 
+class RaftFlowWrapper(nn.Module):
+    """Drop-in replacement for :class:`SpyNet` using torchvision's RAFT-Large.
+
+    Same call convention as SpyNet: ``forward(ref, supp)`` returns the flow
+    ``[N, 2, H, W]`` such that ``warp(supp, flow) ~ ref`` (torchvision RAFT's
+    ``model(img1, img2)`` gives the img1->img2 flow, which matches SpyNet's
+    ``spynet(ref, supp)`` semantics). Input frames are RGB in ``[0, 1]``; RAFT is
+    fed ``[-1, 1]`` with H,W padded to a multiple of 8, and the flow is cropped
+    back to the input resolution. RAFT handles large displacement far better than
+    SpyNet (a fast-object diagnostic showed SpyNet under-estimating ~4x where RAFT
+    is correct), at higher (iterative) cost.
+    """
+
+    def __init__(self, weights_path=None, num_flow_updates=12):
+        super().__init__()
+        # Lazy import so spynet-only runs never touch torchvision's optical_flow.
+        from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+
+        if weights_path is None:
+            self.model = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2, progress=False)
+        else:
+            self.model = raft_large(weights=None)
+            sd = torch.load(weights_path, map_location="cpu")
+            self.model.load_state_dict(sd.get("params", sd) if isinstance(sd, dict) else sd)
+        self.num_flow_updates = int(num_flow_updates)
+
+    def forward(self, ref, supp):
+        h, w = ref.shape[-2:]
+        ph, pw = (8 - h % 8) % 8, (8 - w % 8) % 8
+
+        def prep(x):
+            if ph or pw:
+                x = F.pad(x, (0, pw, 0, ph), mode="replicate")
+            return x * 2.0 - 1.0  # [0,1] -> [-1,1]
+
+        flow = self.model(prep(ref), prep(supp), num_flow_updates=self.num_flow_updates)[-1]
+        return flow[:, :, :h, :w]
+
+
 class GuidedDeformAttnPack(DeformAttnPack):
     """Guided deformable attention module.
 
@@ -865,6 +904,8 @@ class RVRT(nn.Module):
         norm_layer=nn.LayerNorm,
         inputconv_groups=[1, 1, 1, 1, 1, 1],
         spynet_path=None,
+        flow_source="spynet",
+        raft_weights=None,
         max_residue_magnitude=10,
         deformable_groups=12,
         attention_heads=12,
@@ -885,8 +926,14 @@ class RVRT(nn.Module):
         use_checkpoint_ffns = [False if i in no_checkpoint_ffn_blocks else use_checkpoint_ffn for i in range(100)]
         self.cpu_cache_length = cpu_cache_length
 
-        # optical flow
-        self.spynet = SpyNet(spynet_path)
+        # optical flow: SpyNet (default) or RAFT (large-displacement; see diagnostic).
+        _flow_source = str(flow_source).lower()
+        if _flow_source == "raft":
+            self.optical_flow_model = RaftFlowWrapper(weights_path=raft_weights)
+        elif _flow_source == "spynet":
+            self.optical_flow_model = SpyNet(spynet_path)
+        else:
+            raise ValueError(f"flow_source must be 'spynet' or 'raft', got {flow_source!r}")
 
         # shallow feature extraction
         if self.upscale == 4:
@@ -1020,12 +1067,12 @@ class RVRT(nn.Module):
         lqs_1 = lqs[:, :-1, :, :, :].reshape(-1, c, h, w)
         lqs_2 = lqs[:, 1:, :, :, :].reshape(-1, c, h, w)
 
-        flows_backward = self.spynet(lqs_1, lqs_2).view(n, t - 1, 2, h, w)
+        flows_backward = self.optical_flow_model(lqs_1, lqs_2).view(n, t - 1, 2, h, w)
 
         if self.is_mirror_extended:  # flows_forward = flows_backward.flip(1)
             flows_forward = None
         else:
-            flows_forward = self.spynet(lqs_2, lqs_1).view(n, t - 1, 2, h, w)
+            flows_forward = self.optical_flow_model(lqs_2, lqs_1).view(n, t - 1, 2, h, w)
 
         return flows_forward, flows_backward
 
