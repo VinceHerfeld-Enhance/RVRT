@@ -916,7 +916,7 @@ class RVRT(nn.Module):
         norm_layer=nn.LayerNorm,
         inputconv_groups=[1, 1, 1, 1, 1, 1],
         spynet_path=None,
-        flow_source="spynet",
+        flow_source="raft",
         raft_weights=None,
         max_residue_magnitude=10,
         deformable_groups=12,
@@ -938,7 +938,7 @@ class RVRT(nn.Module):
         use_checkpoint_ffns = [False if i in no_checkpoint_ffn_blocks else use_checkpoint_ffn for i in range(100)]
         self.cpu_cache_length = cpu_cache_length
 
-        # optical flow: SpyNet (default) or RAFT (large-displacement; see diagnostic).
+        # optical flow: RAFT (default; large-displacement, see diagnostic) or SpyNet.
         _flow_source = str(flow_source).lower()
         if _flow_source == "raft":
             self.optical_flow_model = RaftFlowWrapper(weights_path=raft_weights)
