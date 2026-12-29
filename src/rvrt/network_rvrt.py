@@ -362,6 +362,78 @@ class GuidedDeformAttnPack(DeformAttnPack):
             return v
 
 
+class _ResBlock(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.conv1 = nn.Conv2d(c, c, 3, 1, 1)
+        self.conv2 = nn.Conv2d(c, c, 3, 1, 1)
+        self.act = nn.LeakyReLU(negative_slope=0.1, inplace=True)
+
+    def forward(self, x):
+        return x + self.conv2(self.act(self.conv1(x)))
+
+
+class AdjacentFlowRefiner(nn.Module):
+    """Residual refinement of an adjacent-frame flow from propagated features (``flow_refine``, arm R).
+
+    For a pair (current frame c, neighbour n) with the current flow ``flow`` on c's grid pointing into n (RVRT /
+    SpyNet convention: ``flow_warp(F_n, flow) ~ F_c``):
+        W     = flow_warp(F_n, flow)                     (bilinear, zero padding, as RVRT warps ``feat_prop``)
+        corr1 = <F_c(p), W(p + d)> / sqrt(C), d in [-r, r]^2                     (full LR, reach +-r px)
+        corr2 = same on 2x2-average-pooled F_c, W (reach +-2r LR px, step 2), bilinearly upsampled x2
+                (RAFT-style 2-level pyramid on the already-warped features)
+        dflow = CNN([P F_c, P W, corr1, corr2, flow])   P = shared 1x1 projection C -> proj
+    CNN: conv3x3 -> width, LReLU, ``n_res`` residual blocks (conv3x3-LReLU-conv3x3 + skip), LReLU, conv3x3 ->
+    width_last, LReLU, conv3x3 -> 2 (zero-initialised -> dflow = 0 at init). 3 + 2 * n_res 3x3 convs: receptive field
+    radius 7 LR px for n_res = 2, on top of the correlation reach. One module is shared by all pairs, both directions
+    and all passes; it is given no pass index. ``flow`` enters in LR pixels, unnormalised.
+    """
+
+    def __init__(self, feat_channels, radius=4, width=128, width_last=64, proj=64, n_res=2):
+        super().__init__()
+        self.radius = int(radius)
+        n_corr = (2 * self.radius + 1) ** 2
+        self.proj = nn.Conv2d(feat_channels, proj, 1)
+        self.head = nn.Sequential(
+            nn.Conv2d(2 * proj + 2 * n_corr + 2, width, 3, 1, 1), nn.LeakyReLU(negative_slope=0.1, inplace=True)
+        )
+        self.res = nn.Sequential(*[_ResBlock(width) for _ in range(n_res)])
+        self.tail = nn.Sequential(
+            nn.LeakyReLU(negative_slope=0.1, inplace=True),
+            nn.Conv2d(width, width_last, 3, 1, 1),
+            nn.LeakyReLU(negative_slope=0.1, inplace=True),
+            nn.Conv2d(width_last, 2, 3, 1, 1),
+        )
+        self.tail[-1].weight.data.zero_()
+        self.tail[-1].bias.data.zero_()
+
+    @property
+    def last(self):
+        return self.tail[-1]
+
+    def correlation(self, a, b):
+        """Local correlation [N, (2r+1)^2, h, w]: channel dy * (2r+1) + dx holds <a(p), b(p + (dx - r, dy - r))>
+        / sqrt(C), zero outside the frame. One shifted product per displacement, reduced at once (no
+        [N, C * (2r+1)^2, h, w] unfold buffer: ~1.6 GB per pair at a 320x180 LR frame)."""
+        r = self.radius
+        h, w = a.shape[-2:]
+        bp = F.pad(b, (r, r, r, r))
+        out = [(a * bp[:, :, dy : dy + h, dx : dx + w]).sum(1) for dy in range(2 * r + 1) for dx in range(2 * r + 1)]
+        return torch.stack(out, 1) / math.sqrt(a.shape[1])
+
+    def forward(self, feat_cur, feat_nb, flow):
+        """feat_cur, feat_nb [N, C, h, w]; flow [N, 2, h, w] (c -> n, LR px). Returns dflow [N, 2, h, w]."""
+        h, w = feat_cur.shape[-2:]
+        warped = flow_warp(feat_nb, flow.permute(0, 2, 3, 1))
+        corr1 = self.correlation(feat_cur, warped)
+        a2 = F.avg_pool2d(feat_cur, 2, ceil_mode=True)
+        b2 = F.avg_pool2d(warped, 2, ceil_mode=True)
+        corr2 = F.interpolate(self.correlation(a2, b2), scale_factor=2, mode="bilinear", align_corners=False)
+        corr2 = corr2[:, :, :h, :w]
+        x = torch.cat([self.proj(feat_cur), self.proj(warped), corr1, corr2, flow], 1)
+        return self.tail(self.res(self.head(x)))
+
+
 def window_partition(x, window_size):
     """Partition the input into windows. Attention will be conducted within the windows.
 
@@ -928,9 +1000,13 @@ class RVRT(nn.Module):
         no_checkpoint_attn_blocks=[],
         no_checkpoint_ffn_blocks=[],
         cpu_cache_length=100,
+        flow_refine=False,
+        flow_refine_radius=4,
+        flow_refine_width=128,
     ):
 
         super().__init__()
+        self.flow_refine = bool(flow_refine)
         self.upscale = upscale
         self.clip_size = clip_size
         self.nonblind_denoising = nonblind_denoising
@@ -1058,6 +1134,88 @@ class RVRT(nn.Module):
         self.upsampler = Upsample(4, 64)
         self.conv_last = nn.Conv3d(64, 3, kernel_size=(1, 3, 3), padding=(0, 1, 1))
 
+        # flow_refine (arm R): adjacent-flow refinement after every propagation pass. Built under a forked RNG so
+        # that turning it on does not move any other module's initialisation; off = no module, no code-path change.
+        self._flow_refine_acc = None
+        if self.flow_refine:
+            with torch.random.fork_rng(devices=[]):
+                self.flow_refiner = AdjacentFlowRefiner(
+                    embed_dims[1], radius=flow_refine_radius, width=flow_refine_width
+                )
+
+    # ------------------------------------------------------------------
+    # flow_refine (arm R)
+    # ------------------------------------------------------------------
+    FLOW_REFINE_PASSES = ("backward_1", "forward_1", "backward_2", "forward_2")
+
+    def refine_adjacent_flows(self, feat_list, flows_forward, flows_backward, module_name):
+        """Refine all adjacent flows, both directions, from the features ``feat_list`` of the pass just run.
+
+        feat_list: the pass's per-clip features (natural time order), each [n, clip_size, C, h, w].
+        flows_forward [n, t-1, 2, h, w]: entry i on frame i+1's grid, pointing into frame i (current = i+1).
+        flows_backward [n, t-1, 2, h, w]: entry i on frame i's grid, pointing into frame i+1 (current = i).
+        Returns (flows_forward + dF, flows_backward + dB), all 2(t-1) flows from ONE batched refiner call (one
+        call per adjacent pair under cpu_cache). Records mean |dflow| (L2 per pixel, LR px) for this pass.
+        """
+        dev = self.flow_refiner.proj.weight.device
+        if self.cpu_cache:
+            new_f, new_b, dsum = [], [], 0.0
+            for i in range(flows_forward.shape[1]):
+                f_i = feat_list[i // self.clip_size][:, i % self.clip_size].to(dev)
+                f_j = feat_list[(i + 1) // self.clip_size][:, (i + 1) % self.clip_size].to(dev)
+                fl = torch.cat([flows_forward[:, i], flows_backward[:, i]], 0).to(dev)
+                d = self.flow_refiner(torch.cat([f_j, f_i], 0), torch.cat([f_i, f_j], 0), fl)
+                dsum = dsum + d.detach().float().norm(dim=1).mean()
+                out = (fl + d).to(flows_forward.device)
+                new_f.append(out[: f_i.shape[0]])
+                new_b.append(out[f_i.shape[0] :])
+            self._record_flow_refine(module_name, dsum / flows_forward.shape[1])
+            return torch.stack(new_f, 1), torch.stack(new_b, 1)
+        feat = torch.cat(feat_list, 1)
+        n, t, c, h, w = feat.shape
+        f_prev, f_next = feat[:, :-1], feat[:, 1:]
+        cur = torch.cat([f_next, f_prev], 1).flatten(0, 1)  # forward flows: current = i+1; backward: current = i
+        nb = torch.cat([f_prev, f_next], 1).flatten(0, 1)
+        fl = torch.cat([flows_forward, flows_backward], 1)
+        d = self.flow_refiner(cur, nb, fl.flatten(0, 1)).view(n, 2 * (t - 1), 2, h, w)
+        self._record_flow_refine(module_name, d.detach().float().norm(dim=2).mean())
+        out = fl + d
+        return out[:, : t - 1], out[:, t - 1 :]
+
+    def _record_flow_refine(self, module_name, mean_d):
+        """Accumulate (sum over calls of mean |dflow|) per pass + the number of calls; no host sync."""
+        k = self.FLOW_REFINE_PASSES.index(module_name)
+        acc = torch.zeros(len(self.FLOW_REFINE_PASSES) + 3, device=mean_d.device)
+        acc[k] = mean_d
+        acc[-3] = 1.0
+        self._flow_refine_acc = acc if self._flow_refine_acc is None else self._flow_refine_acc + acc.to(
+            self._flow_refine_acc.device
+        )
+
+    def record_flow_refine_export(self, refined, raw):
+        """Accumulate mean |refined - raw| (L2 per pixel, LR px) of the flows handed to the caller."""
+        if self._flow_refine_acc is None:
+            return
+        self._flow_refine_acc[-2] += (refined.detach().float() - raw.float()).norm(dim=2).mean().to(
+            self._flow_refine_acc.device
+        )
+        self._flow_refine_acc[-1] += 1.0
+
+    def flow_refine_stats(self, reset=True):
+        """Logging: fr_d_<pass> = mean |dflow| of that pass (LR px; 4 calls per forward, one per pass) and
+        fr_export_diff = mean |refined - raw RAFT| of the exported adjacent flows, averaged over the forwards since
+        the last reset. {} when flow_refine is off or nothing ran."""
+        if self._flow_refine_acc is None:
+            return {}
+        v = self._flow_refine_acc.tolist()
+        if reset:
+            self._flow_refine_acc = None
+        n_pass = len(self.FLOW_REFINE_PASSES)
+        calls = max(v[n_pass] / n_pass, 1.0)
+        out = {f"fr_d_{p}": v[i] / calls for i, p in enumerate(self.FLOW_REFINE_PASSES)}
+        out["fr_export_diff"] = v[-2] / max(v[-1], 1.0)
+        return out
+
     def compute_flow(self, lqs):
         """Compute optical flow using SPyNet for feature alignment.
 
@@ -1104,6 +1262,33 @@ class RVRT(nn.Module):
             if torch.norm(lqs_1 - lqs_2.flip(1)) == 0:
                 self.is_mirror_extended = True
 
+    def _compose_clip_flows(self, flows, flow_idx, n_clips):
+        """``(flow_n1, flow_n2)`` of every clip step in one go (verbatim from RVRT f4f9e1b; used by flow_refine).
+
+        Same first/second-order compositions as the loop in :meth:`propagate`, batched over the clip axis: forward
+        elementwise identical (grid_sample is per-sample), backward reassociates the accumulation into ``flows``
+        (~9e-8 relative, measured in f4f9e1b). Returns two [n, n_clips - 1, clip_size, 2, h, w] tensors, indexed by
+        ``i - 1`` for loop step ``i``.
+        """
+        cs = self.clip_size
+        steps = range(1, n_clips)
+        f01 = flows[:, [flow_idx[cs * i - 1] for i in steps]]  # [n, I, 2, h, w]
+        f12 = flows[:, [flow_idx[cs * i] for i in steps]]
+        f23 = flows[:, [flow_idx[cs * i + 1] for i in steps]]
+
+        n, num_steps, _, h, w = f01.shape
+        src = torch.cat([f01, f12], 1).flatten(0, 1)
+        grid = torch.cat([f12, f23], 1).flatten(0, 1).permute(0, 2, 3, 1)
+        warped = flow_warp(src, grid).view(n, 2 * num_steps, 2, h, w)
+
+        flow_n02 = f12 + warped[:, :num_steps]
+        flow_n13 = f23 + warped[:, num_steps:]
+        flow_n03 = f23 + flow_warp(flow_n02.flatten(0, 1), f23.flatten(0, 1).permute(0, 2, 3, 1)).view(
+            n, num_steps, 2, h, w
+        )
+
+        return torch.stack([flow_n02, flow_n13], 2), torch.stack([f12, flow_n03], 2)
+
     def propagate(self, feats, flows, module_name, updated_flows=None):
         """Propagate the latent clip features throughout the sequence.
 
@@ -1138,11 +1323,22 @@ class RVRT(nn.Module):
         if self.cpu_cache:
             feat_prop = feat_prop.cuda()
 
+        # flow_refine: clip flows composed for all steps at once (f4f9e1b's batched composition; flag-off path
+        # untouched). Not under cpu_cache, which keeps ``flows`` on the host one step at a time.
+        composed_n1 = composed_n2 = None
+        if self.flow_refine and not self.cpu_cache and len(clip_idx) > 1:
+            composed_n1, composed_n2 = self._compose_clip_flows(flows, flow_idx, len(clip_idx))
+
         last_key = list(feats)[-2]
         for i in range(0, len(clip_idx)):
             idx_c = clip_idx[i]
             if i > 0:
-                if "_1" in module_name:
+                # flow_refine: every pass composes its clip flows from the (refined) adjacent flows it is given,
+                # with the same code as pass 1; the pass-1 deformable-offset means are neither recorded nor used.
+                if composed_n1 is not None:
+                    flow_n1 = composed_n1[:, i - 1]
+                    flow_n2 = composed_n2[:, i - 1]
+                elif "_1" in module_name or self.flow_refine:
                     flow_n01 = flows[:, flow_idx[self.clip_size * i - 1], :, :, :]
                     flow_n12 = flows[:, flow_idx[self.clip_size * i], :, :, :]
                     flow_n23 = flows[:, flow_idx[self.clip_size * i + 1], :, :, :]
@@ -1181,7 +1377,7 @@ class RVRT(nn.Module):
                     feat_prop.flip(1).flatten(0, 1), flow_n2.permute(0, 1, 3, 4, 2).flatten(0, 1)
                 ).view(n, feat_prop.shape[1], feat_prop.shape[2], h, w)
 
-                if "_1" in module_name:
+                if "_1" in module_name and not self.flow_refine:
                     feat_prop, flow_n1, flow_n2 = self.deform_align[module_name](
                         feat_q, feat_k, feat_prop, [feat_prop_warped1, feat_prop_warped2], [flow_n1, flow_n2], True
                     )
@@ -1310,6 +1506,12 @@ class RVRT(nn.Module):
                 module_name = f"{direction}_{iter_}"
                 feats[module_name] = []
                 feats = self.propagate(feats, flows, module_name, updated_flows)
+                if self.flow_refine:
+                    if flows_forward is None:
+                        flows_forward = flows_backward.flip(1)
+                    flows_forward, flows_backward = self.refine_adjacent_flows(
+                        feats[module_name], flows_forward, flows_backward, module_name
+                    )
 
         # reconstruction
         return self.upsample(lqs[:, :, :3, :, :], feats)
